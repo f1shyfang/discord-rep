@@ -1,43 +1,105 @@
 # discord-rep
 
-A standalone Discord-style community chat application.
+> **Describe your community. See it happen.**
+> A self-hosted, Discord-style community chat app — servers, channels, DMs, roles, invitations and moderation — built on Next.js Pages Router, tRPC, Neon Postgres and Clerk, deployed to Cloudflare Workers.
 
-## Discord-style app design
+[![Next.js](https://img.shields.io/badge/Next.js-16.4.5-FF5A29?style=flat-square)](https://nextjs.org)
+[![Node.js](https://img.shields.io/badge/Node.js-26.13.0%20LTS-339933?style=flat-square)](https://nodejs.org)
+[![TypeScript](https://img.shields.io/badge/TypeScript-7.0.2-3178C6?style=flat-square)](https://www.typescriptlang.org)
+[![React](https://img.shields.io/badge/React-19.3.1-61DAFB?style=flat-square)](https://react.dev)
+[![CI](https://github.com/f1shyfang/discord-rep/actions/workflows/ci.yml/badge.svg)](https://github.com/f1shyfang/discord-rep/actions/workflows/ci.yml)
+[![Live](https://img.shields.io/badge/Live-discord.michaelfeng.me-4C6EF5?style=flat-square)](https://discord.michaelfeng.me)
 
-See the [design documentation](docs/design/README.md) for the SDD, UI/UX specification, HLD, LLD, database schema, and API interfaces. The text-chat application is implemented; voice and file uploads/scanning are deferred. See [implementation and verification notes](docs/IMPLEMENTATION.md) for setup, supported flows, runtime choices and release gates.
+---
 
-A fullstack starter adapted from [Anh Dao's Next.js guidelines](https://github.com/zitianqin/anh-dao-2024-nextjs-guidelines), built upon Nam Dao's original work. Original attribution and the Pages Router, TypeScript, Tailwind, tRPC, and Zod architecture are retained; tests now use Vitest.
+## Demo & Visual Preview
 
-This copy uses **Clerk** for authentication, **Drizzle ORM** for database access, **Neon Postgres** for relational data, **Cloudflare R2** for private S3-compatible file storage, and **Doppler** for secrets. It uses Next.js 16 LTS, Node.js 26 LTS, stable React 19, TypeScript 7, and the Clerk Core 3 SDK, while retaining the source's Pages Router architecture.
+<p align="center">
+  <img src="docs/assets/demo.gif" alt="The chat workspace: a server rail, channel list, the #general conversation as messages are typed and sent, a reply from a second member, a reaction, an edited marker, and a typing indicator" width="100%">
+  <br>
+  <sub><b>▶ Send, reply, react, edit — every read and write authorized per request, with bodies fetched through the API rather than pushed over the event stream.</b></sub>
+</p>
 
-## Versions and compatibility
+<p align="center">
+  <sub>Interface walkthrough rendered from the <a href="docs/design/UI-UX.md">UI/UX specification</a> (real layout metrics and palette). For the running app, open <a href="https://discord.michaelfeng.me">discord.michaelfeng.me</a> or run <code>npm run dev:secrets</code>.</sub>
+</p>
 
-| Component           | Version                  |
-| ------------------- | ------------------------ |
-| Next.js             | 16.4.5 (Active LTS line) |
-| Node.js             | 26.13.0 LTS              |
-| React / React DOM   | 19.3.1 stable            |
-| TypeScript compiler | 7.0.2 stable             |
+---
 
-`.nvmrc` pins Node 26.13.0 and CI reads that file. The engine range accepts Node 26.13.0 through the rest of Node 26. React and React DOM use the same exact version.
+## The Vision
 
-TypeScript 7's native compiler is installed as `@typescript/native` using an npm alias. Its executable is still `tsc`, so `npm run typecheck` and Next.js's default CLI checker use TypeScript 7. ESLint and other tools that need the older JavaScript compiler API resolve `typescript` to Microsoft's `@typescript/typescript6` compatibility package (which provides `tsc6`). This follows [Microsoft's side-by-side setup](https://devblogs.microsoft.com/typescript/announcing-typescript-7-0/#running-side-by-side-with-typescript-6.0). Next.js uses its [project-local CLI type checker](https://nextjs.org/docs/app/api-reference/config/typescript#using-typescript-7); type errors are not skipped.
+Chat products are trivial to prototype and hard to make trustworthy: the interesting work is not the message bubble, it is who may read it, what survives a delete, and how a client reconnects without leaking history.
 
-Next.js 16 uses Turbopack for development and production builds and `src/proxy.ts` for Clerk request authentication. ESLint uses flat configuration in `eslint.config.mjs`; builds run lint explicitly because Next.js 16 no longer runs it automatically. Vitest runs tests as ESM and does not depend on `ts-node` or the TypeScript compiler API.
+**discord-rep** changes the shape of that work:
+
+1. **Authoritative by construction:** Every read and write resolves the user from verified Clerk session data, never from client input. Permissions are layered per channel, invitations are hashed and expiring, and moderation actions leave audit records.
+2. **Realtime without trusting the stream:** Server-sent event hints carry no message bodies — only invalidations. Bodies always arrive through independently authorized API reads, with per-conversation monotonic sequencing, reconnect refetch and a five-second polling fallback.
+3. **Lifecycle treated as a feature:** Expected-version edits and deletes, nonce-based send idempotency, tombstones, seven-day transactional purge of deleted communities, Clerk-webhook-driven account anonymization and session revocation, plus scheduled encrypted database backups.
+4. **Concrete flows:**
+   - "Create a server" → atomic creation of owner, `everyone` role, `general` channel, ready for an invitation.
+   - "Invite a friend" → exact-handle friend request, canonical DM, history preserved through unfriending.
+   - "Undo that" → edit or delete with expected-version checks instead of blind last-write-wins.
+
+Voice channels and user file uploads were deliberately deferred; the UI does not simulate them.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart TD
+    subgraph Client ["Client — React 19 / Pages Router"]
+        UI["Workspace · Conversation · Friends · Settings"]
+    end
+
+    subgraph Core ["Application — Next.js 16 on Cloudflare Workers"]
+        TRPC["tRPC routers<br/>servers · channels · messages · invites<br/>social · moderation · users · storage"]
+        SSE["GET /api/chat-events<br/>SSE invalidation hints"]
+        HOOK["POST /api/webhooks/clerk<br/>verified, deduped"]
+        AUTH["Clerk session verification<br/>src/proxy.ts"]
+    end
+
+    subgraph Data ["Data & Services"]
+        PG[("Neon Postgres<br/>Drizzle ORM")]
+        R2[("Cloudflare R2<br/>private bucket")]
+        CL["Clerk<br/>identity & sessions"]
+    end
+
+    subgraph Ops ["Operations"]
+        DOP["Doppler<br/>secrets per environment"]
+        GH["GitHub Actions<br/>CI · maintenance · encrypted backup"]
+    end
+
+    UI -->|tRPC over HTTPS| TRPC
+    UI -->|EventSource| SSE
+    UI -->|signed PUT / GET| R2
+    TRPC --> AUTH
+    AUTH --> CL
+    TRPC -->|Drizzle over HTTP| PG
+    TRPC -->|signed URLs| R2
+    SSE -->|authorized deltas| PG
+    HOOK -->|deletion · revocation| PG
+    CL --> HOOK
+    GH --> PG
+    DOP --> Core
+```
+
+**Trust boundaries.** The client never decides membership or permissions. The tRPC layer verifies the session, validates with Zod, and then authorizes. Postgres holds durable domain records and dedupe state; the event stream is a hint channel, not a source of truth; R2 is private and reachable only through short-lived signed URLs derived from the verified user ID.
+
+---
 
 ## Quick start
 
 1. Install Node.js 26.13.0 LTS (`nvm install && nvm use`) and run `npm ci`.
-2. Create a Clerk application in the [Clerk Dashboard](https://dashboard.clerk.com). Enable your preferred sign-in methods there, including Google if needed. Copy the development publishable key and secret key into Doppler as described below. OAuth credentials are configured in Clerk, not in this app.
-3. Create a [Neon project](https://console.neon.tech) and a development branch. Copy its pooled connection URL into `DATABASE_URL` and its direct connection URL into `DIRECT_DATABASE_URL`. Both use PostgreSQL with `sslmode=require`.
-4. Install the [Doppler CLI](https://docs.doppler.com/docs/cli), log in with `doppler login`, and create a project named `discord` with a `dev` config, matching `doppler.yaml`. If using a different project/config, update `doppler.yaml`.
-5. In the Doppler dashboard, add the Clerk and database variables listed in `.env.example`. Add the optional R2 variables when enabling file storage (see below). That file contains placeholders only. Run `doppler setup` in this directory to select the project/config.
-6. Run `npm run db:migrate` to apply the committed Drizzle migration to your development database.
-7. Run `npm run dev:secrets` and open [localhost:3000](http://localhost:3000). Sign up and open `/channels/@me` to complete your profile and create or join a community. The starter `/jobs` example remains available.
+2. Create a Clerk application in the [Clerk Dashboard](https://dashboard.clerk.com), enable your sign-in methods (Google included), and keep the OAuth configuration there rather than in this app.
+3. Create a [Neon project](https://console.neon.tech) and a development branch. Put the pooled URL in `DATABASE_URL` and the direct URL in `DIRECT_DATABASE_URL`, both with `sslmode=require`.
+4. Install the [Doppler CLI](https://docs.doppler.com/docs/cli), `doppler login`, and create project `discord` with a `dev` config (or update `doppler.yaml`). Add the variables from `.env.example`, then run `doppler setup` here.
+5. Run `npm run db:migrate` to apply the committed Drizzle migrations (`0001`–`0005`) to your development branch.
+6. Run `npm run dev:secrets`, open [localhost:3000](http://localhost:3000), complete your profile at `/channels/@me`, create a server and invite a second signed-in user.
 
-Clerk, Neon, Doppler, and (for file storage) R2 resources and real credentials must be configured for a live run. This repository does not provision accounts or contain credentials.
+Clerk, Neon, Doppler and (optionally) R2 resources must exist before a live run. This repository provisions no accounts and contains no credentials.
 
-## Commands
+### Commands
 
 | Command                 | Purpose                                                         |
 | ----------------------- | --------------------------------------------------------------- |
@@ -52,38 +114,27 @@ Clerk, Neon, Doppler, and (for file storage) R2 resources and real credentials m
 | `npm run lint`          | Run ESLint                                                      |
 | `npm test`              | Run Vitest tests                                                |
 | `npm run test:coverage` | Run tests with V8 coverage                                      |
+| `npm run test:e2e`      | Playwright browser tests against an isolated schema             |
+| `npm run check:deployment` | Public HTTPS probes of the deployed instance                 |
+| `npm run db:backup`     | Encrypted database backup                                       |
 
-The standard `dev`, `build`, and `start` commands also work when a hosting platform or shell already injects environment variables. You can use a gitignored `.env.local` locally instead, but Doppler is the primary secrets source. Drizzle commands use Doppler; no dotenv files are loaded by `drizzle.config.ts`.
+Plain `dev`, `build` and `start` work when a host or shell already injects environment variables; a gitignored `.env.local` is an acceptable local alternative to Doppler.
 
-## Architecture and guidelines
+---
 
-- **API layer:** `src/pages/api` and `src/server/api` handle transport, authentication, authorization, and Zod validation. Public tRPC procedures remain public; protected procedures reject requests without a verified Clerk user ID.
-- **Service layer:** `src/libs/user/userJobHelper.ts` owns job operations and depends on a small repository interface. Inject repositories to test service behavior independently of the ORM.
-- **Data layer:** `DrizzleJobRepository` implements persistence. `src/server/db/schema.ts` defines starter posts/jobs and exports the chat schema; `src/server/db.ts` connects Drizzle to Neon over HTTP. Use a WebSocket or PostgreSQL driver if future features require interactive transactions.
-- **File storage:** `src/server/storage/r2.ts` wraps the S3 SDK for a private Cloudflare R2 bucket. The protected `storage` tRPC router derives object ownership from the verified Clerk user ID and issues short-lived signed URLs. Storage configuration is loaded lazily, so the base app and CI build work without R2 credentials.
-- **Authentication:** `src/proxy.ts` establishes Clerk request authentication; `_app.tsx` provides Clerk's client context. Clerk owns identity and sessions. Chat stores an application profile mapped to the verified Clerk ID, with UUID references between domain records; starter records still store Clerk IDs directly. The signed Clerk webhook handles account deletion and session revocation when configured.
-- **Ownership:** Derive user IDs from verified server authentication, never client input. Scope reads and writes to that ID. Public access to the home and jobs pages does not grant access to protected tRPC procedures.
-- **Secrets:** Store separate development, staging, and production values in Doppler. `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` is intentionally browser-visible and must be available at build time; all other listed variables stay server-side. Never add a `NEXT_PUBLIC_` prefix to secrets or log credentials.
-- **Errors:** Propagate database failures through tRPC so clients can display errors; do not hide them behind successful empty results.
-- **Testing:** Name tests `*.test.ts`, inject dependencies, and exercise ownership and error paths. Run the checks above before pushing changes.
+## How the pieces fit
 
-## Schema changes
+- **API layer:** `src/pages/api` and `src/server/api` own transport, authentication, authorization and Zod validation. Public procedures stay public; protected procedures reject requests without a verified Clerk user ID.
+- **Chat domain:** `src/server/chat/` holds core mutation logic, permissions, identity and maintenance; `src/server/db/chat-schema.ts` plus `drizzle/0001`–`0005` define the schema.
+- **Service layer:** `src/libs/user/userJobHelper.ts` depends on a small repository interface, so behaviour is testable without the ORM.
+- **Data layer:** `src/server/db.ts` connects Drizzle to Neon over HTTP. Interactive transactions would need a WebSocket or PostgreSQL driver.
+- **Event stream:** `GET /api/chat-events` emits bounded invalidation hints with JWT lifetime and per-tick authorization; no credential appears in the stream URL.
+- **Ownership rule:** Derive user IDs from verified server authentication, never from client input, and scope every read and write to that ID.
+- **Errors:** Database failures propagate through tRPC so clients can surface them; they are not hidden behind successful empty results.
 
-Edit `src/server/db/schema.ts`, run `npm run db:generate`, inspect and commit the generated SQL and metadata in `drizzle/`, then run `npm run db:migrate` against an isolated Neon development branch. Use a direct URL for migrations and a pooled URL for runtime queries. Apply reviewed migrations to production in a controlled deployment step; builds do not run migrations automatically.
+### File storage (optional)
 
-This is a fresh starter schema. Migration `0000` creates posts and jobs; migrations `0001`–`0005` add chat, presence, search, identity revocation and account lifecycle handling. It does not migrate existing user accounts, sessions, or application records from an older installation. If adapting an existing app, plan a separate account and data migration before connecting a populated production database.
-
-## Cloudflare R2 file storage
-
-1. Create a private bucket in the [Cloudflare R2 dashboard](https://dash.cloudflare.com). Leave public access (`r2.dev` and custom public domains) disabled. Use separate buckets and credentials for development and production.
-2. Create an [R2 S3 API token](https://developers.cloudflare.com/r2/api/tokens/) with **Object Read & Write** access scoped to that bucket. Copy its Access Key ID and Secret Access Key into Doppler, not into the repository.
-3. Set these server-only Doppler variables: `R2_ACCOUNT_ID` (the 32-character Cloudflare account ID), `R2_BUCKET_NAME`, `R2_ACCESS_KEY_ID`, and `R2_SECRET_ACCESS_KEY`.
-4. Apply `config/r2-cors.example.json` in the bucket's CORS settings for local development. Replace or extend `AllowedOrigins` with your exact deployed app origins for other environments. No wildcard origin is needed. The upload request must send the returned `Content-Type` header.
-5. Restart the app after changing secrets. The S3 client uses region `auto` and endpoint `https://<account-id>.r2.cloudflarestorage.com`, following [Cloudflare's S3 SDK example](https://developers.cloudflare.com/r2/examples/aws/aws-sdk-js-v3/).
-
-All R2 variables are optional for the rest of the app. Calling storage procedures without all four produces `PRECONDITION_FAILED` with a setup message. R2 resources are not provisioned automatically; no live bucket credentials are committed.
-
-The authenticated API exposes:
+`src/server/storage/r2.ts` wraps the S3 SDK for a **private** Cloudflare R2 bucket, loaded lazily so the base app and CI build work without R2 secrets. Set the server-only Doppler variables `R2_ACCOUNT_ID`, `R2_BUCKET_NAME`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, apply `config/r2-cors.example.json` to the bucket's CORS rules, and restart.
 
 | Procedure                   | Input                       | Result                                                      |
 | --------------------------- | --------------------------- | ----------------------------------------------------------- |
@@ -91,98 +142,51 @@ The authenticated API exposes:
 | `storage.createDownloadUrl` | `{ key }`                   | `{ url, expiresIn }` for a private GET download             |
 | `storage.deleteObject`      | `{ key }`                   | `{ deleted: true }` after deleting an owned object          |
 
-For example, inside a React component or custom hook:
+Keys follow `users/<clerk-user-id>/<random-uuid>/<sanitized-filename>`; foreign prefixes and traversal are rejected, downloads are served as attachments, and URLs expire after five minutes. Upload signatures bind `Content-Type` but do not inspect contents or enforce quotas — add application validation before issuing URLs. Missing configuration returns `PRECONDITION_FAILED` with a setup message.
 
-```tsx
-const upload = api.storage.createUploadUrl.useMutation();
-const download = api.storage.createDownloadUrl.useMutation();
+### Schema changes
 
-async function uploadFile(file: File) {
-  const signed = await upload.mutateAsync({
-    fileName: file.name,
-    contentType: file.type || "application/octet-stream",
-  });
-  const response = await fetch(signed.url, {
-    method: "PUT",
-    headers: signed.headers,
-    body: file,
-  });
-  if (!response.ok) throw new Error("File upload failed");
-  return signed.key; // Save this key with your application's record after success.
-}
+Edit `src/server/db/schema.ts`, run `npm run db:generate`, inspect and commit the SQL and metadata in `drizzle/`, then `npm run db:migrate` against an isolated branch. Migrations use the direct URL, runtime queries use the pooled URL, and builds never run migrations automatically. Migration `0001`'s deferred owner-membership constraint and composite index ordering are intentional — preserve them when regenerating.
 
-async function downloadFile(key: string) {
-  const signed = await download.mutateAsync({ key });
-  window.location.assign(signed.url);
-}
-```
+---
 
-Import `api` from `~/utils/api`. The service also supports server-side use via `getR2Storage()` from `~/server/storage`; always pass a verified user ID, never a user ID supplied by a client.
+## Deployment
 
-Object keys use `users/<clerk-user-id>/<random-uuid>/<sanitized-filename>`, so repeated filenames do not overwrite one another. Download and delete operations reject foreign user prefixes and path traversal. Downloads are served as attachments with `application/octet-stream`. These procedures do not list bucket contents or create public object URLs.
+The app is deployed on Cloudflare Workers at [discord.michaelfeng.me](https://discord.michaelfeng.me) using `cloudflare.config.ts` and the vinext production bundle. Production secrets live in Doppler project `discord`, config `prd`; Clerk webhooks and daily GitHub Actions cleanup are enabled.
 
-Signed URLs expire after five minutes and can be reused until they expire. Treat them as temporary bearer credentials and avoid logging them. The upload signature binds the `Content-Type` header, but it does not inspect file contents or enforce a hard size/quota limit. Add application-specific validation and quotas before issuing URLs when your product needs them. This starter does not create a file metadata table; persist returned keys in your own data model as needed.
+Subsequent releases: apply reviewed migrations separately, build with `npm run build:vinext` using production Clerk keys, then `cf deploy --prebuilt --secrets-file <private-json-file>` containing only `DATABASE_URL`, `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY`, `CLERK_SECRET_KEY` and `CLERK_WEBHOOK_SIGNING_SECRET`. Keep that file outside the repository and delete it after use. Production uses Neon branch `main`; local development and preview environments use a separate `development` branch with distinct credentials.
 
-Tests exercise real offline SigV4 signing, ownership and traversal rejection, configuration errors, and API authentication. Real R2 uploads and downloads require a configured account, bucket, credentials, and CORS policy. See [presigned URLs](https://developers.cloudflare.com/r2/api/s3/presigned-urls/) and [R2 CORS](https://developers.cloudflare.com/r2/buckets/cors/) for provider details.
+For Vercel, import the repository and wire the [Doppler integration](https://docs.doppler.com/docs/vercel); keep previews on their own Neon branch and Clerk development instance. For any other host, inject a scoped Doppler service token through that platform's secret store and run `doppler run -- npm run start`. Never commit a service token, and keep migrations out of routine builds and untrusted pull-request jobs.
 
-## CI and deployment
+---
 
-GitHub Actions runs installation, type checking, linting, Vitest, the dependency audit, and a production build with explicit non-secret placeholder values. CI verifies compilation without contacting Clerk, Neon, or R2; live authentication and persistence need configured services.
+## Versions and tested behaviour
 
-The app is deployed on Cloudflare Workers at
-[discord.michaelfeng.me](https://discord.michaelfeng.me). The `discord` Worker uses
-`cloudflare.config.ts` and the vinext production bundle. Production secrets are
-stored in Doppler project `discord`, config `prd`; Clerk webhooks and daily
-GitHub Actions cleanup are enabled. See [deployment verification](docs/IMPLEMENTATION.md#cloudflare-deployment--8-november-2026)
-for the checks performed and remaining release gates.
+| Component           | Version                  |
+| ------------------- | ------------------------ |
+| Next.js             | 16.4.5 (Active LTS line) |
+| Node.js             | 26.13.0 LTS              |
+| React / React DOM   | 19.3.1 stable            |
+| TypeScript compiler | 7.0.2 stable             |
 
-For subsequent Cloudflare releases, apply reviewed database migrations separately,
-build with `npm run build:vinext` using production Clerk keys, and deploy the
-prebuilt output with `cf deploy --prebuilt --secrets-file <private-json-file>`.
-The secret file must contain only `DATABASE_URL`,
-`NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY`, `CLERK_SECRET_KEY` and
-`CLERK_WEBHOOK_SIGNING_SECRET`; keep it outside the repository and remove it after
-use. The direct database URL belongs only in migration/maintenance environments.
-Production uses Neon branch `main`; local development, Doppler `dev` /
-`dev_personal`, and Vercel Development/Preview use the separate `development`
-branch with distinct credentials. Development started with the production schema
-and no application data. Keep migrations and experiments on that branch.
-Voice and chat file uploads remain deferred.
+TypeScript 7's native compiler is installed as `@typescript/native` via an npm alias and still exposes `tsc`, so `npm run typecheck` and Next's CLI checker use it. Tools needing the older JavaScript compiler API resolve `typescript` to Microsoft's `@typescript/typescript6` package, per [Microsoft's side-by-side guidance](https://devblogs.microsoft.com/typescript/announcing-typescript-7-0/#running-side-by-side-with-typescript-6.0). Next.js 16 builds with Turbopack, `src/proxy.ts` handles Clerk request authentication, and ESLint runs explicitly because Next.js 16 no longer does so during builds.
 
-For Vercel, import this repository and configure the [Doppler Vercel integration](https://docs.doppler.com/docs/vercel) to sync the appropriate secrets config to each deployment environment. Keep preview deployments on a separate Neon branch and Clerk development instance. The normal build command is `npm run build`; the platform injects the synced variables. Apply migrations separately before releasing code that depends on them.
+### Testing
 
-For another host, inject a scoped Doppler service token through that platform's secret store and use `doppler run -- npm run start`. Never commit a service token. Keep migrations out of routine builds and untrusted pull-request jobs.
+Vitest covers permissions, message bodies, the storage router and R2 signing, the Clerk webhook, the job helper, conversation rendering and an integration suite against a real Postgres. Playwright covers the browser flows with `@axe-core/playwright` accessibility gates. CI installs the lockfile, runs `npm audit --audit-level=low`, type checks, lints, tests and builds against placeholder values — no live Clerk, Neon or R2 calls.
 
-## Dependency maintenance
+`npm audit` reports zero vulnerabilities, including development dependencies, from a clean `npm ci` of the committed lockfile. Jest was replaced by Vitest because its `deepmerge` 4.3.1 dependency has no patched stable release for [GHSA-gcqx-w48m-w2h4](https://github.com/advisories/GHSA-gcqx-w48m-w2h4). The `overrides` in `package.json` pin patched Minimatch and esbuild versions, and scope three ESLint plugin peer ranges to ESLint 10 — remove those peer overrides once upstream declares support.
 
-All direct packages use their current stable release lines. Major dependency updates include tRPC 11, TanStack React Query 5, Zod 4, Tailwind CSS 4, ESLint 10, Prettier 3, and Vitest 5. Tailwind 4 uses `@tailwindcss/postcss` and CSS theme configuration in `src/styles/globals.css`; its bundled CSS processing replaces the separate Autoprefixer dependency.
+---
 
-`npm audit` reports **zero vulnerabilities**, including development dependencies, after a clean install of the committed lockfile. Run `npm ci` and `npm audit` to reproduce the result. Audit results describe advisories known at the time of the check; CI runs the audit so new reports are visible.
+## Documentation
 
-The test suite moved from Jest to Vitest because the latest Jest release still depends on `deepmerge` 4.3.1, which has no published patched stable release for [GHSA-gcqx-w48m-w2h4](https://github.com/advisories/GHSA-gcqx-w48m-w2h4). The suite retains ownership and error handling coverage and adds an HTTP test for tRPC serialization, anonymous rejection, and Zod request validation. Frontend tests can opt into the installed jsdom environment with `// @vitest-environment jsdom`.
+- [Design documentation](docs/design/README.md) — SDD, UI/UX specification, HLD, LLD, database schema and API interfaces.
+- [Implementation and verification notes](docs/IMPLEMENTATION.md) — setup, supported flows, runtime choices and release gates.
+- [Public readiness](docs/PUBLIC-READINESS.md) — launch gates and verification evidence.
+- [Operations](docs/OPERATIONS.md) — maintenance, backup and recovery procedures.
+- [Account lifecycle](docs/ACCOUNT-LIFECYCLE.md) — retained history, administrator succession and deletion behaviour.
 
-The `overrides` in `package.json` address remaining upstream constraints without suppressing audit results:
+`npm run check:deployment` probes the public deployment and `npm run test:load` runs an explicit load smoke against a disposable development database. Neither establishes the full 1,000-client capacity target.
 
-- Affected Minimatch 7–11.0.0 dependencies resolve to patched 11.0.5. Older unaffected Minimatch consumers keep their original API.
-- Drizzle Kit's legacy `@esbuild-kit/core-utils` loader uses patched esbuild 0.28.2 instead of vulnerable 0.18.20. Migration generation is checked against this override.
-- Three ESLint plugins (`import`, `jsx-a11y`, and `react`) still declare peer ranges ending at ESLint 9. Their scoped peer overrides select the project's stable ESLint 10; the complete project lint check verifies this configuration. Remove these peer overrides once upstream declares ESLint 10 support.
-
-TypeScript's compatibility aliases remain as described above: the project uses stable TypeScript 7 for compilation and Microsoft's TypeScript 6 API package for tools that still need it. No preview compiler or test-runner releases are used.
-
-## References
-
-- [Original guidelines](https://github.com/zitianqin/anh-dao-2024-nextjs-guidelines)
-- [Clerk Pages Router authentication](https://clerk.com/docs/reference/nextjs/pages-router/get-auth)
-- [Clerk middleware](https://clerk.com/docs/reference/nextjs/clerk-middleware)
-- [Drizzle and Neon](https://orm.drizzle.team/docs/connect-neon)
-- [Doppler CLI](https://docs.doppler.com/docs/cli)
-- [tRPC](https://trpc.io/docs)
-
-See the [account deletion and community archive policy](docs/ACCOUNT-LIFECYCLE.md)
-for retained history, administrator succession and deletion behavior.
-
-Public launch gates and verification evidence are tracked in
-[PUBLIC-READINESS.md](docs/PUBLIC-READINESS.md); maintenance and recovery procedures
-are in [OPERATIONS.md](docs/OPERATIONS.md). Use `npm run check:deployment` for public
-HTTPS probes and `npm run test:load` for the explicit disposable development load
-smoke. Neither command establishes the full 1,000-client capacity target.
+Adapted from [Anh Dao's Next.js guidelines](https://github.com/zitianqin/anh-dao-2024-nextjs-guidelines), built on Nam Dao's original work; the Pages Router, TypeScript, Tailwind, tRPC and Zod architecture is retained.
